@@ -15,7 +15,7 @@ RAW_WIDTH = 4000
 CROP_SIZE = 256           # 随机裁剪大小
 
 # 归一化参数
-INP_SCALE = 12800.0       # 输入归一化除数
+INP_SCALE = 2000.0       # 输入归一化除数
 
 # 噪声模型路径
 NOISE_MODEL_PATH = 'noise_model.json'
@@ -24,7 +24,7 @@ NOISE_MODEL_PATH = 'noise_model.json'
 AUG_BRIGHTNESS_MIN = 0.5  # 随机亮度下限
 AUG_BRIGHTNESS_MAX = 1.6  # 随机亮度上限
 AUG_GAIN_MIN = 1.0        # 随机 Gain 下限
-AUG_GAIN_MAX = 8.0        # 随机 Gain 上限
+AUG_GAIN_MAX = 16.0        # 随机 Gain 上限
 
 # ==========================================
 # Part 1: k-Sigma Math & Helpers
