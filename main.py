@@ -9,8 +9,8 @@ import ksigma
 from torch.cuda.amp import autocast, GradScaler
 
 IF_WANDB = 1
-PRE_LOAD_PTH = None#"pretrain.pth"
-LEARNING_RATE = 0.0006
+PRE_LOAD_PTH = None#"denoise_epoch_10.pth"
+LEARNING_RATE = 0.002
 NUM_EPOCHS = 100000
 
 def train():
@@ -23,9 +23,9 @@ def train():
     if IF_WANDB:
         import wandb
         os.environ["WANDB_API_KEY"] = "72217df9e0f4d28c36a5727db964576fb2caac26"
-        wandb.init(project="n2n-project-new", name="add noise")
+        wandb.init(project="n2n-project-new", name="add noise_nikon_adamW_52")
 
-    dataset = ksigma.RawDenoisingDataset(glob.glob("train_data/*.raw"))
+    dataset = ksigma.RawDenoisingDataset()
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True, num_workers=8, pin_memory=True)
 
     # 模型
@@ -33,7 +33,7 @@ def train():
     if PRE_LOAD_PTH:
         checkpoint = torch.load(PRE_LOAD_PTH, map_location=device)
         model.load_state_dict(checkpoint, strict=True)
-    optimizer = optim.Adam(model.parameters(),lr=LEARNING_RATE)
+    optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, betas=(0.9, 0.99) ,amsgrad=False)
     scaler = GradScaler()
 
     model.train()
@@ -48,7 +48,7 @@ def train():
                 outputs = model(inputs)
                 loss = torch.abs(outputs - targets)
                 loss_ref = torch.mean(torch.abs(inputs - targets), dim=(1, 2, 3))
-                loss = loss / loss_ref[:, None, None, None]
+                loss = loss / (loss_ref[:, None, None, None] + loss_ref.mean() / 100) #防止除0
                 loss = loss.mean()
 
             scaler.scale(loss).backward()
@@ -59,6 +59,7 @@ def train():
 
             if batch_idx % 10 == 0:
                 print(f"Epoch [{epoch}/{NUM_EPOCHS}] Step [{batch_idx}] RMS Loss: {loss.item():.6f}")
+
 
         # 打印损失函数
         avg_loss = epoch_loss / len(dataloader)

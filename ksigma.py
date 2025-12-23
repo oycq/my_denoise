@@ -5,6 +5,8 @@ import torch
 import cv2
 from torch.utils.data import Dataset
 import sys
+import glob
+import rawpy, exifread
 
 # ==========================================
 # [MACRO] CONFIGURATION MACROS
@@ -22,7 +24,7 @@ NOISE_MODEL_PATH = 'noise_model.json'
 
 # 数据增强参数 (Augmentation)
 AUG_BRIGHTNESS_MIN = 0.5  # 随机亮度下限
-AUG_BRIGHTNESS_MAX = 1.6  # 随机亮度上限
+AUG_BRIGHTNESS_MAX = 2  # 随机亮度上限
 AUG_GAIN_MIN = 1.0        # 随机 Gain 下限
 AUG_GAIN_MAX = 16.0        # 随机 Gain 上限
 
@@ -98,15 +100,18 @@ def unpack_rggb_to_bayer(rggb):
 # Part 3: The Dataset
 # ==========================================
 class RawDenoisingDataset(Dataset):
-    def __init__(self, raw_files):
+    def __init__(self):
         self.raw_images = []
+        raw_files = glob.glob("train_data/*.NEF")
         print(f"Loading {len(raw_files)} raw images and generating pyramid...")
 
         for filename in raw_files:
-            # 读取原始数据
-            raw_data = np.fromfile(filename, dtype=np.uint16)
-            image = raw_data.reshape((RAW_HEIGHT, RAW_WIDTH))
-            image_float = image.astype(np.float32) / 65535.0
+            print(filename)
+            raw = rawpy.imread(filename)
+            raw_image = raw.raw_image
+            image_float = raw_image.astype(np.float32)
+            image_float = (image_float - raw.black_level_per_channel[0]) / raw.white_level
+            image_float = image_float[1:-15, 1:-15] #bayer rggb->bggr
 
             # 1. 原始尺度 (Level 0) -> (4, H/2, W/2)
             patch_4ch = pack_raw_bayer_to_rggb(image_float)
@@ -126,7 +131,7 @@ class RawDenoisingDataset(Dataset):
         print(f"Total images in pyramid dataset: {len(self.raw_images)}")
 
     def __len__(self):
-        return len(self.raw_images) * 333
+        return len(self.raw_images) * 40
 
     def __getitem__(self, idx):
         # 1. Random img

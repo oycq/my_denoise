@@ -2,4 +2,4 @@ wandb
 __pycache__
 results_backup
 results
-
+train_data
