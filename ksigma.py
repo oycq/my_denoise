@@ -6,7 +6,8 @@ import cv2
 from torch.utils.data import Dataset
 import sys
 import glob
-import rawpy, exifread
+import rawpy
+import concurrent.futures
 
 # ==========================================
 # [MACRO] CONFIGURATION MACROS
@@ -99,34 +100,45 @@ def unpack_rggb_to_bayer(rggb):
 # ==========================================
 # Part 3: The Dataset
 # ==========================================
+def process_single_raw(filename):
+    print(filename)
+    raw = rawpy.imread(filename)
+    raw_image = raw.raw_image
+    image_float = raw_image.astype(np.float32)
+    image_float = (image_float - raw.black_level_per_channel[0]) / raw.white_level
+    image_float = image_float[1:-15, 1:-15] #bayer rggb->bggr
+
+    # 1. 原始尺度 (Level 0) -> (4, H/2, W/2)
+    img = pack_raw_bayer_to_rggb(image_float)
+
+    # 准备 OpenCV 格式: (C, H, W) -> (H, W, C)
+    img = img.transpose(1, 2, 0)
+
+    # 2. 1/2 尺度 (Level 1)
+    img_half = cv2.pyrDown(img)
+
+    # 3. 1/4 尺度 (Level 2)
+    img_quarter = cv2.pyrDown(img_half)
+
+    # 4. 还原torch格式
+    img = img.transpose(2, 0, 1)
+    img_half = img_half.transpose(2, 0, 1)
+    img_quarter = img_quarter.transpose(2, 0, 1)
+    return [img, img_half, img_quarter]
+
 class RawDenoisingDataset(Dataset):
     def __init__(self):
         self.raw_images = []
         raw_files = glob.glob("train_data/*.NEF")
         print(f"Loading {len(raw_files)} raw images and generating pyramid...")
 
-        for filename in raw_files:
-            print(filename)
-            raw = rawpy.imread(filename)
-            raw_image = raw.raw_image
-            image_float = raw_image.astype(np.float32)
-            image_float = (image_float - raw.black_level_per_channel[0]) / raw.white_level
-            image_float = image_float[1:-15, 1:-15] #bayer rggb->bggr
-
-            # 1. 原始尺度 (Level 0) -> (4, H/2, W/2)
-            patch_4ch = pack_raw_bayer_to_rggb(image_float)
-            self.raw_images.append(patch_4ch)
-
-            # 准备 OpenCV 格式: (C, H, W) -> (H, W, C)
-            img_hwc = patch_4ch.transpose(1, 2, 0)
-
-            # 2. 1/2 尺度 (Level 1)
-            img_half = cv2.pyrDown(img_hwc)
-            self.raw_images.append(img_half.transpose(2, 0, 1))
-
-            # 3. 1/4 尺度 (Level 2)
-            img_quarter = cv2.pyrDown(img_half)
-            self.raw_images.append(img_quarter.transpose(2, 0, 1))
+        #多线程加载数据
+        with concurrent.futures.ProcessPoolExecutor(max_workers=16) as executor:
+            results = list(executor.map(process_single_raw, raw_files))
+        for [img, img_half, img_quarter] in results:
+            self.raw_images.append(img)
+            self.raw_images.append(img_half)
+            self.raw_images.append(img_quarter)
 
         print(f"Total images in pyramid dataset: {len(self.raw_images)}")
 
