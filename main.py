@@ -6,7 +6,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 import net
 import ksigma
-from torch.cuda.amp import autocast, GradScaler
+from torch.amp import autocast, GradScaler
 
 IF_WANDB = 1
 PRE_LOAD_PTH = None#"denoise_epoch_10.pth"
@@ -23,7 +23,7 @@ def train():
     if IF_WANDB:
         import wandb
         os.environ["WANDB_API_KEY"] = "72217df9e0f4d28c36a5727db964576fb2caac26"
-        wandb.init(project="n2n-project-new", name="add noise_nikon_adamW_52")
+        wandb.init(project="test_model", name="nikon")
 
     dataset = ksigma.RawDenoisingDataset()
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True, num_workers=8, pin_memory=True)
@@ -33,7 +33,7 @@ def train():
     if PRE_LOAD_PTH:
         checkpoint = torch.load(PRE_LOAD_PTH, map_location=device)
         model.load_state_dict(checkpoint, strict=True)
-    optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, betas=(0.9, 0.99) ,amsgrad=False)
+    optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, betas=(0.9, 0.95) ,amsgrad=False)
     scaler = GradScaler()
 
     model.train()
@@ -44,7 +44,7 @@ def train():
             inputs, targets = inputs.to(device), targets.to(device)
             
             optimizer.zero_grad()
-            with autocast():
+            with autocast("cuda"):
                 outputs = model(inputs)
                 loss = torch.abs(outputs - targets)
                 loss_ref = torch.mean(torch.abs(inputs - targets), dim=(1, 2, 3))
