@@ -15,7 +15,7 @@ import concurrent.futures
 # 图像相关
 RAW_HEIGHT = 3000
 RAW_WIDTH = 4000
-CROP_SIZE = 256           # 随机裁剪大小
+CROP_SIZE = 512           # 随机裁剪大小
 
 # 归一化参数
 INP_SCALE = 2000.0       # 输入归一化除数
@@ -70,31 +70,28 @@ def add_noise_transformed(transformed_clean):
 # Part 2: Tensor Shape Utils (Pack/Pad)
 # ==========================================
 
-def pack_raw_bayer_to_rggb(raw_img):
-    # (H, W) -> (4, H/2, W/2)
-    H, W = raw_img.shape
-    H = (H // 2) * 2
-    W = (W // 2) * 2
-    raw_img = raw_img[:H, :W]
+def pyrimd_bayer(bayer_img):
+    # (H, W) -> (H/2, W/2)，各通道 2x2 块均值后再回到单通道
+    H, W = bayer_img.shape
+    r = bayer_img[0::2, 0::2]
+    gr = bayer_img[0::2, 1::2]
+    gb = bayer_img[1::2, 0::2]
+    b = bayer_img[1::2, 1::2]
 
-    R = raw_img[0::2, 0::2]
-    Gr = raw_img[0::2, 1::2]
-    Gb = raw_img[1::2, 0::2]
-    B = raw_img[1::2, 1::2]
-    
-    return np.stack([R, Gr, Gb, B], axis=0)
+    def avg2x2(x):
+        return (x[0::2, 0::2] + x[1::2, 0::2] + x[0::2, 1::2] + x[1::2, 1::2]) * 0.25
 
-def unpack_rggb_to_bayer(rggb):
-    # (4, H/2, W/2) -> (H, W)
-    C, H_half, W_half = rggb.shape
-    H, W = H_half * 2, W_half * 2
-    bayer = np.zeros((H, W), dtype=rggb.dtype)
-    
-    bayer[0::2, 0::2] = rggb[0] # R
-    bayer[0::2, 1::2] = rggb[1] # Gr
-    bayer[1::2, 0::2] = rggb[2] # Gb
-    bayer[1::2, 1::2] = rggb[3] # B
-    
+    r_ds = avg2x2(r)
+    gr_ds = avg2x2(gr)
+    gb_ds = avg2x2(gb)
+    b_ds = avg2x2(b)
+
+    h, w = H // 2, W // 2
+    bayer = np.zeros((h, w), dtype=r_ds.dtype)
+    bayer[0::2, 0::2] = r_ds
+    bayer[0::2, 1::2] = gr_ds
+    bayer[1::2, 0::2] = gb_ds
+    bayer[1::2, 1::2] = b_ds
     return bayer
 
 # ==========================================
@@ -108,22 +105,13 @@ def process_single_raw(filename):
     image_float = (image_float - raw.black_level_per_channel[0]) / raw.white_level
     image_float = image_float[1:-15, 1:-15] #bayer rggb->bggr
 
-    # 1. 原始尺度 (Level 0) -> (4, H/2, W/2)
-    img = pack_raw_bayer_to_rggb(image_float)
+    # 1. 原始尺度 (Level 0) -> (H, W)
+    img = image_float
 
-    # 准备 OpenCV 格式: (C, H, W) -> (H, W, C)
-    img = img.transpose(1, 2, 0)
+    # 2. 手写 Bayer 金字塔
+    img_half = pyrimd_bayer(img)
+    img_quarter = pyrimd_bayer(img_half)
 
-    # 2. 1/2 尺度 (Level 1)
-    img_half = cv2.pyrDown(img)
-
-    # 3. 1/4 尺度 (Level 2)
-    img_quarter = cv2.pyrDown(img_half)
-
-    # 4. 还原torch格式
-    img = img.transpose(2, 0, 1)
-    img_half = img_half.transpose(2, 0, 1)
-    img_quarter = img_quarter.transpose(2, 0, 1)
     return [img, img_half, img_quarter]
 
 class RawDenoisingDataset(Dataset):
@@ -148,24 +136,27 @@ class RawDenoisingDataset(Dataset):
     def __getitem__(self, idx):
         # 1. Random img
         file_idx = np.random.randint(0, len(self.raw_images))
-        patch_4ch = self.raw_images[file_idx]
+        patch_bayer = self.raw_images[file_idx]
         
         # 2. Random Crop to CROP_SIZE
-        _, H, W = patch_4ch.shape
-        h_start = np.random.randint(0, H - CROP_SIZE)
-        w_start = np.random.randint(0, W - CROP_SIZE)
-        patch_4ch = patch_4ch[:, h_start:h_start + CROP_SIZE, w_start:w_start + CROP_SIZE]
+        H, W = patch_bayer.shape
+        # Bayer 采样需要 2 像素对齐，起点使用 2 的倍数
+        max_h_start = H - CROP_SIZE
+        max_w_start = W - CROP_SIZE
+        h_start = np.random.randint(0, max_h_start // 2 + 1) * 2
+        w_start = np.random.randint(0, max_w_start // 2 + 1) * 2
+        patch_bayer = patch_bayer[h_start:h_start + CROP_SIZE, w_start:w_start + CROP_SIZE]
 
         # 3. Augmentation (使用宏定义的参数)
         brightness_scale = np.random.uniform(AUG_BRIGHTNESS_MIN, AUG_BRIGHTNESS_MAX)
-        patch_4ch = patch_4ch * brightness_scale
+        patch_bayer = patch_bayer * brightness_scale
 
         gain = np.random.uniform(AUG_GAIN_MIN, AUG_GAIN_MAX)
 
         # 4. Transform & Noise
         k, sigma2 = get_noise_parameters(gain)
         
-        clean_transformed = k_sigma_transform(patch_4ch, k, sigma2, inverse=False)
+        clean_transformed = k_sigma_transform(patch_bayer, k, sigma2, inverse=False)
         noisy_transformed = add_noise_transformed(clean_transformed)
         
         # 5. Normalize (使用宏定义的 INP_SCALE)
@@ -174,8 +165,8 @@ class RawDenoisingDataset(Dataset):
 
         # 6. Return Data
         params = np.array([k, sigma2, gain], dtype=np.float32)
-        return (torch.from_numpy(input_tensor).float(), 
-                torch.from_numpy(target_tensor).float(),
+        return (torch.from_numpy(input_tensor[None, ...]).float(), 
+                torch.from_numpy(target_tensor[None, ...]).float(),
                 torch.from_numpy(params).float())
 
 # ==========================================
@@ -200,12 +191,11 @@ def save_visual_comparison(noisy_tensor, pred_tensor, clean_tensor, params_tenso
     pred = k_sigma_transform(pred, k, sigma2, inverse=True)
     clean = k_sigma_transform(clean, k, sigma2, inverse=True)
 
-    # 3. Unpack
-    noisy_bayer = unpack_rggb_to_bayer(noisy)
-    pred_bayer = unpack_rggb_to_bayer(pred)
-    clean_bayer = unpack_rggb_to_bayer(clean)
+    # 3. Post Process (输入已是 Bayer 单通道)
+    noisy_bayer = np.squeeze(noisy)
+    pred_bayer = np.squeeze(pred)
+    clean_bayer = np.squeeze(clean)
 
-    # 4. Post Process
     def process_for_display(bayer_img):
         img = np.clip(bayer_img, 0, 1)
         img = np.power(img, 1.0/2.2) # Gamma

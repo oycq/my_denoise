@@ -128,6 +128,9 @@ class Network(nn.Module):
     def __init__(self):
         super().__init__()
 
+        self.pack = nn.PixelUnshuffle(2)
+        self.unpack = nn.PixelShuffle(2)
+
         self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
         self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=2)
         self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=2)
@@ -144,8 +147,9 @@ class Network(nn.Module):
         self.out1 = Conv2D(in_channels=16, out_channels=4, kernel_size=3, stride=1, padding=1, is_seperable=False, has_relu=False)
 
     def forward(self, inp):
+        packed = self.pack(inp)
 
-        conv0 = self.conv0(inp)
+        conv0 = self.conv0(packed)
         conv1 = self.enc1(conv0)
         conv2 = self.enc2(conv1)
         conv3 = self.enc3(conv2)
@@ -161,7 +165,8 @@ class Network(nn.Module):
         x = self.out0(x)
         x = self.out1(x)
 
-        pred = inp + x
+        pred = packed + x
+        pred = self.unpack(pred)
         return pred
 
 
