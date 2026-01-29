@@ -3,3 +3,4 @@ __pycache__
 results_backup
 results
 train_data
+*.onnx

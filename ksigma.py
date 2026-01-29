@@ -78,13 +78,10 @@ def pyrimd_bayer(bayer_img):
     gb = bayer_img[1::2, 0::2]
     b = bayer_img[1::2, 1::2]
 
-    def avg2x2(x):
-        return (x[0::2, 0::2] + x[1::2, 0::2] + x[0::2, 1::2] + x[1::2, 1::2]) * 0.25
-
-    r_ds = avg2x2(r)
-    gr_ds = avg2x2(gr)
-    gb_ds = avg2x2(gb)
-    b_ds = avg2x2(b)
+    r_ds = cv2.pyrDown(r)
+    gr_ds = cv2.pyrDown(gr)
+    gb_ds = cv2.pyrDown(gb)
+    b_ds = cv2.pyrDown(b)
 
     h, w = H // 2, W // 2
     bayer = np.zeros((h, w), dtype=r_ds.dtype)
