@@ -110,15 +110,20 @@ class DecoderStage(nn.Module):
         super().__init__()
 
         self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3)
-        self.upsample = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2, padding=0)
+        self.upsample = nn.Upsample(scale_factor=2, mode="nearest")
+        self.up_conv = Conv2D(
+            in_channels, out_channels,
+            kernel_size=3, stride=1, padding=1,
+            is_seperable=True, has_relu=False,
+        )
         self.proj_conv = Conv2D(skip_in_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=True)
-        # M.init.msra_normal_(self.upsample.weight, mode='fan_in', nonlinearity='linear')
 
     def forward(self, inputs):
         inp, skip = inputs
 
         x = self.decode_conv(inp)
         x = self.upsample(x)
+        x = self.up_conv(x)
         y = self.proj_conv(skip)
         return x + y
 
@@ -169,11 +174,3 @@ class Network(nn.Module):
         pred = self.unpack(pred)
         return pred
 
-
-if __name__ == "__main__":
-    net = Network()
-    # img = mge.tensor(np.random.randn(1, 4, 64, 64).astype(np.float32))
-    img = torch.randn(1, 4, 64, 64, device=torch.device('cpu'), dtype=torch.float32)
-    out = net(img)
-
-# vim: ts=4 sw=4 sts=4 expandtab
