@@ -38,8 +38,9 @@ class EncoderBlock(nn.Module):
     def __init__(self, in_channels: int, mid_channels: int, out_channels: int, stride: int = 1):
         super().__init__()
 
-        self.conv1 = Conv2D(in_channels, mid_channels, kernel_size=5, stride=stride, padding=2, is_seperable=True, has_relu=True)
-        self.conv2 = Conv2D(mid_channels, out_channels, kernel_size=5, stride=1, padding=2, is_seperable=True, has_relu=False)
+        # BPU 约束：kernel 的 C*W*H 需要小于 255。
+        self.conv1 = Conv2D(in_channels, mid_channels, kernel_size=3, stride=stride, padding=1, is_seperable=True, has_relu=True)
+        self.conv2 = Conv2D(mid_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=False)
 
         self.proj = (
             nn.Identity()
@@ -136,17 +137,17 @@ class Network(nn.Module):
         self.pack = nn.PixelUnshuffle(2)
         self.unpack = nn.PixelShuffle(2)
 
+        # 受限于 BPU：通道数/卷积核展开维度受限，这里把整网最大通道压到 28
+        # packed: PixelUnshuffle(2) 后通道为 4
         self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
-        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=2)
-        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=2)
-        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=4)
-        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=4)
+        self.enc1 = EncoderStage(in_channels=16, out_channels=24, num_blocks=1)
+        self.enc2 = EncoderStage(in_channels=24, out_channels=28, num_blocks=1)
+        self.enc3 = EncoderStage(in_channels=28, out_channels=28, num_blocks=1)
 
-        self.encdec = Conv2D(in_channels=512, out_channels=64, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
-        self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64)
-        self.dec2 = DecoderStage(in_channels=64, skip_in_channels=128, out_channels=32)
-        self.dec3 = DecoderStage(in_channels=32, skip_in_channels=64, out_channels=32)
-        self.dec4 = DecoderStage(in_channels=32, skip_in_channels=16, out_channels=16)
+        self.encdec = Conv2D(in_channels=28, out_channels=28, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
+        self.dec1 = DecoderStage(in_channels=28, skip_in_channels=28, out_channels=28)
+        self.dec2 = DecoderStage(in_channels=28, skip_in_channels=24, out_channels=24)
+        self.dec3 = DecoderStage(in_channels=24, skip_in_channels=16, out_channels=16)
 
         self.out0 = DecoderBlock(in_channels=16, out_channels=16, kernel_size=3)
         self.out1 = Conv2D(in_channels=16, out_channels=4, kernel_size=3, stride=1, padding=1, is_seperable=False, has_relu=False)
@@ -158,14 +159,12 @@ class Network(nn.Module):
         conv1 = self.enc1(conv0)
         conv2 = self.enc2(conv1)
         conv3 = self.enc3(conv2)
-        conv4 = self.enc4(conv3)
 
-        conv5 = self.encdec(conv4)
+        conv4 = self.encdec(conv3)
 
-        up3 = self.dec1((conv5, conv3))
-        up2 = self.dec2((up3, conv2))
-        up1 = self.dec3((up2, conv1))
-        x = self.dec4((up1, conv0))
+        up2 = self.dec1((conv4, conv2))
+        up1 = self.dec2((up2, conv1))
+        x = self.dec3((up1, conv0))
 
         x = self.out0(x)
         x = self.out1(x)

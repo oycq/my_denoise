@@ -8,8 +8,8 @@ def main():
     model = Network().eval()
 
     # 加载训练好的权重
-    state_dict = torch.load("results/denoise_epoch_5800.pth", map_location="cpu")
-    model.load_state_dict(state_dict)
+    state_dict = torch.load("results/denoise_epoch_280.pth", map_location="cpu")
+    #model.load_state_dict(state_dict)
 
     # Input shape: NCHW = 1x4x640x544
     dummy_input = torch.randn(1, 1, 1280, 1088, dtype=torch.float32)
