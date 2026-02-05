@@ -8,7 +8,7 @@ import net
 import ksigma
 from torch.amp import autocast, GradScaler
 
-IF_WANDB = 1
+IF_WANDB = 0
 PRE_LOAD_PTH = None#"denoise_epoch_10.pth"
 LEARNING_RATE = 0.002
 NUM_EPOCHS = 100000

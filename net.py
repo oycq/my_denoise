@@ -1,132 +1,141 @@
 #!/usr/bin/env python3
 import torch
 import torch.nn as nn
-from collections import OrderedDict
-
-import numpy as np
 
 
-def Conv2D(
-        in_channels: int, out_channels: int,
-        kernel_size: int, stride: int, padding: int,
-        is_seperable: bool = False, has_relu: bool = False,
-):
-    modules = OrderedDict()
+def _assert_even_channels(ch: int, name: str) -> None:
+    # 你要求 groups = channel//2，因此 channel 必须是偶数
+    if ch % 2 != 0:
+        raise ValueError(f"{name} 必须是偶数以满足 groups=channel//2，但得到 {ch}")
 
-    if is_seperable:
-        modules['depthwise'] = nn.Conv2d(
-            in_channels, in_channels, kernel_size, stride, padding,
-            groups=in_channels, bias=False,
+
+class GroupSeparableConv2d(nn.Module):
+    """
+    按你的要求实现“可分离卷积”：
+    - group conv: in->in, groups=in_channels//2（每组 2 个通道）
+    - pointwise: 1x1, in->out
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        *,
+        kernel_size: int = 3,
+        stride: int = 1,
+        padding: int = 1,
+        has_relu: bool = True,
+    ) -> None:
+        super().__init__()
+        _assert_even_channels(in_channels, "in_channels")
+        if in_channels < 2:
+            raise ValueError(f"in_channels 需要 >=2 才能使用 groups=channel//2: got {in_channels}")
+
+        self.group = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=in_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            groups=in_channels // 2,
+            bias=False,
         )
-        modules['pointwise'] = nn.Conv2d(
-            in_channels, out_channels,
-            kernel_size=1, stride=1, padding=0, bias=True,
-        )
-    else:
-        modules['conv'] = nn.Conv2d(
-            in_channels, out_channels, kernel_size, stride, padding,
+        self.point = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
             bias=True,
         )
-    if has_relu:
-        modules['relu'] = nn.ReLU()
+        self.act = nn.ReLU(inplace=True) if has_relu else nn.Identity()
 
-    return nn.Sequential(modules)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.group(x)
+        x = self.point(x)
+        return self.act(x)
 
 
-class EncoderBlock(nn.Module):
+class ConvBlock(nn.Module):
+    """两层可分离卷积；可选在第一层做 stride=2 下采样。"""
 
-    def __init__(self, in_channels: int, mid_channels: int, out_channels: int, stride: int = 1):
+    def __init__(self, in_channels: int, out_channels: int, *, downsample: bool = False) -> None:
         super().__init__()
+        stride0 = 2 if downsample else 1
+        self.conv0 = GroupSeparableConv2d(in_channels, out_channels, stride=stride0, has_relu=True)
+        self.conv1 = GroupSeparableConv2d(out_channels, out_channels, stride=1, has_relu=True)
 
-        # BPU 约束：kernel 的 C*W*H 需要小于 255。
-        self.conv1 = Conv2D(in_channels, mid_channels, kernel_size=3, stride=stride, padding=1, is_seperable=True, has_relu=True)
-        self.conv2 = Conv2D(mid_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=False)
-
-        self.proj = (
-            nn.Identity()
-            if stride == 1 and in_channels == out_channels else
-            Conv2D(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, is_seperable=True, has_relu=False)
-        )
-        self.relu = nn.ReLU()
-
-    def forward(self, x):
-        proj = self.proj(x)
-
-        x = self.conv1(x)
-        x = self.conv2(x)
-
-        x = x + proj
-        return self.relu(x)
-
-
-def EncoderStage(in_channels: int, out_channels: int, num_blocks: int):
-
-    blocks = [
-        EncoderBlock(
-            in_channels=in_channels,
-            mid_channels=out_channels//4,
-            out_channels=out_channels,
-            stride=2,
-        )
-    ]
-    for _ in range(num_blocks-1):
-        blocks.append(
-            EncoderBlock(
-                in_channels=out_channels,
-                mid_channels=out_channels//4,
-                out_channels=out_channels,
-                stride=1,
-            )
-        )
-
-    return nn.Sequential(*blocks)
-
-
-class DecoderBlock(nn.Module):
-
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3):
-        super().__init__()
-
-        padding = kernel_size // 2
-        self.conv0 = Conv2D(
-            in_channels, out_channels, kernel_size=kernel_size, padding=padding,
-            stride=1, is_seperable=True, has_relu=True,
-        )
-        self.conv1 = Conv2D(
-            out_channels, out_channels, kernel_size=kernel_size, padding=padding,
-            stride=1, is_seperable=True, has_relu=False,
-        )
-
-    def forward(self, x):
-        inp = x
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.conv0(x)
         x = self.conv1(x)
-        x = x + inp
         return x
 
 
-class DecoderStage(nn.Module):
+class Conv2DInterpolate(nn.Module):
+    """
+    用 conv + PixelShuffle(DepthToSpace) 等效替代 nearest 上采样（避免 Resize 算子）。
 
-    def __init__(self, in_channels: int, skip_in_channels: int, out_channels: int):
+    说明：当 scale_factor=2 时，conv 会把通道变为原来的 4 倍，然后 PixelShuffle 恢复通道数，
+    并把 H/W 放大 2 倍。
+
+    为了更快：这里用 1x1 的分组卷积（groups=in_channels//2）做通道扩展并固定权重，
+    与 nearest 的行为仍然完全等效（只是“复制值到 4 个子像素”，不需要 3x3 参与）。
+    """
+
+    def __init__(self, inputs_channel: int, scale_factor: int = 2) -> None:
         super().__init__()
+        if scale_factor != 2:
+            raise ValueError("当前网络每次上采样固定为 2 倍；如需更大倍率建议级联多次 2x。")
+        _assert_even_channels(inputs_channel, "inputs_channel")
+        if inputs_channel < 2:
+            raise ValueError(f"inputs_channel 需要 >=2 才能使用 groups=channel//2: got {inputs_channel}")
 
-        self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3)
-        self.upsample = nn.Upsample(scale_factor=2, mode="nearest")
-        self.up_conv = Conv2D(
-            in_channels, out_channels,
-            kernel_size=3, stride=1, padding=1,
-            is_seperable=True, has_relu=False,
+        self.conv = nn.Conv2d(
+            in_channels=inputs_channel,
+            out_channels=inputs_channel * (scale_factor**2),
+            kernel_size=1,
+            bias=False,
+            padding=0,
+            groups=inputs_channel // 2,
         )
-        self.proj_conv = Conv2D(skip_in_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=True)
+        self.depth2space = nn.PixelShuffle(scale_factor)
+        self._init_weights(scale_factor=scale_factor)
 
-    def forward(self, inputs):
-        inp, skip = inputs
+    def _init_weights(self, scale_factor: int) -> None:
+        with torch.no_grad():
+            w = torch.zeros_like(self.conv.weight)
+            # conv weight shape: [out_channels, in_channels/groups, 1, 1]
+            # groups = C/2, 每组 2 个输入通道，对应 8 个输出通道（每个输入复制 4 份）。
+            groups = self.conv.groups
+            in_per_group = self.conv.in_channels // groups  # 2
+            out_per_group = self.conv.out_channels // groups  # 8 (当 scale_factor=2)
 
-        x = self.decode_conv(inp)
+            for g in range(groups):
+                # 组内第 0 个输入通道 -> 组内前 4 个输出
+                for k in range(scale_factor**2):
+                    w[g * out_per_group + k, 0, 0, 0] = 1.0
+                # 组内第 1 个输入通道 -> 组内后 4 个输出
+                for k in range(scale_factor**2):
+                    w[g * out_per_group + (scale_factor**2) + k, 1, 0, 0] = 1.0
+            self.conv.weight.copy_(w)
+        self.conv.weight.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        return self.depth2space(x)
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
+        super().__init__()
+        # BPU/工具链：Resize(int16) 支持不佳，因此用 conv + PixelShuffle 等效替代 nearest 上采样
+        self.upsample = Conv2DInterpolate(inputs_channel=in_channels, scale_factor=2)
+        self.fuse = ConvBlock(in_channels + skip_channels, out_channels, downsample=False)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         x = self.upsample(x)
-        x = self.up_conv(x)
-        y = self.proj_conv(skip)
-        return x + y
+        x = torch.cat([x, skip], dim=1)
+        return self.fuse(x)
 
 
 class Network(nn.Module):
@@ -137,37 +146,39 @@ class Network(nn.Module):
         self.pack = nn.PixelUnshuffle(2)
         self.unpack = nn.PixelShuffle(2)
 
-        # 受限于 BPU：通道数/卷积核展开维度受限，这里把整网最大通道压到 28
-        # packed: PixelUnshuffle(2) 后通道为 4
-        self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
-        self.enc1 = EncoderStage(in_channels=16, out_channels=24, num_blocks=1)
-        self.enc2 = EncoderStage(in_channels=24, out_channels=28, num_blocks=1)
-        self.enc3 = EncoderStage(in_channels=28, out_channels=28, num_blocks=1)
+        # 4 层 UNet（3 次下采样 + bottleneck），最大通道保持 28（和你原始网络一致）。
+        # 注意：全程要求 groups=in_channels/2，因此所有通道都选偶数。
+        c1, c2, c3, c4 = 16, 20, 24, 28
 
-        self.encdec = Conv2D(in_channels=28, out_channels=28, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
-        self.dec1 = DecoderStage(in_channels=28, skip_in_channels=28, out_channels=28)
-        self.dec2 = DecoderStage(in_channels=28, skip_in_channels=24, out_channels=24)
-        self.dec3 = DecoderStage(in_channels=24, skip_in_channels=16, out_channels=16)
+        # encoder（输入来自 pack 后 4 通道）
+        self.enc1 = ConvBlock(4, c1, downsample=False)   # 1/2
+        self.enc2 = ConvBlock(c1, c2, downsample=True)   # 1/4
+        self.enc3 = ConvBlock(c2, c3, downsample=True)   # 1/8
+        self.enc4 = ConvBlock(c3, c4, downsample=True)   # 1/16
 
-        self.out0 = DecoderBlock(in_channels=16, out_channels=16, kernel_size=3)
-        self.out1 = Conv2D(in_channels=16, out_channels=4, kernel_size=3, stride=1, padding=1, is_seperable=False, has_relu=False)
+        self.bottleneck = ConvBlock(c4, c4, downsample=False)
+
+        # decoder
+        self.dec3 = UpBlock(in_channels=c4, skip_channels=c3, out_channels=c3)  # 1/8
+        self.dec2 = UpBlock(in_channels=c3, skip_channels=c2, out_channels=c2)  # 1/4
+        self.dec1 = UpBlock(in_channels=c2, skip_channels=c1, out_channels=c1)  # 1/2
+
+        # 输出到 packed 的 4 通道，再 residual + unpack 回原图
+        self.out = nn.Conv2d(c1, 4, kernel_size=3, stride=1, padding=1, bias=True)
 
     def forward(self, inp):
         packed = self.pack(inp)
 
-        conv0 = self.conv0(packed)
-        conv1 = self.enc1(conv0)
-        conv2 = self.enc2(conv1)
-        conv3 = self.enc3(conv2)
+        s1 = self.enc1(packed)
+        s2 = self.enc2(s1)
+        s3 = self.enc3(s2)
+        s4 = self.enc4(s3)
 
-        conv4 = self.encdec(conv3)
-
-        up2 = self.dec1((conv4, conv2))
-        up1 = self.dec2((up2, conv1))
-        x = self.dec3((up1, conv0))
-
-        x = self.out0(x)
-        x = self.out1(x)
+        x = self.bottleneck(s4)
+        x = self.dec3(x, s3)
+        x = self.dec2(x, s2)
+        x = self.dec1(x, s1)
+        x = self.out(x)
 
         pred = packed + x
         pred = self.unpack(pred)
