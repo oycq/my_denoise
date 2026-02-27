@@ -32,22 +32,28 @@ AUG_GAIN_MAX = 16.0        # 随机 Gain 上限
 # ==========================================
 # Part 1: k-Sigma Math & Helpers
 # ==========================================
+_NOISE_MODEL = None
+def _load_noise_model_once():
+    global _NOISE_MODEL
+    if _NOISE_MODEL is None:
+        if not os.path.exists(NOISE_MODEL_PATH):
+            print("未找到噪模文件")
+            sys.exit(0)
+        with open(NOISE_MODEL_PATH, 'r') as f:
+            _NOISE_MODEL = json.load(f)
+    return _NOISE_MODEL
+
 
 def get_noise_parameters(gain):
-    if os.path.exists(NOISE_MODEL_PATH):
-        with open(NOISE_MODEL_PATH, 'r') as f:
-            model = json.load(f)
-        a_k = model['k_coefficients']['a']
-        b_k = model['k_coefficients']['b']
-        k = a_k * gain + b_k
-        
-        a_sigma2 = model['sigma2_coefficients']['a']
-        b_sigma2 = model['sigma2_coefficients']['b']
-        c_sigma2 = model['sigma2_coefficients']['c']
-        sigma2 = a_sigma2 * (gain ** 2) + b_sigma2 * gain + c_sigma2
-    else:
-        print("未找到噪模文件")
-        sys.exit(0)
+    model = _load_noise_model_once()
+    a_k = model['k_coefficients']['a']
+    b_k = model['k_coefficients']['b']
+    k = a_k * gain + b_k
+
+    a_sigma2 = model['sigma2_coefficients']['a']
+    b_sigma2 = model['sigma2_coefficients']['b']
+    c_sigma2 = model['sigma2_coefficients']['c']
+    sigma2 = a_sigma2 * (gain ** 2) + b_sigma2 * gain + c_sigma2
     return k, sigma2
 
 def k_sigma_transform(x, k, sigma2, inverse=False):
