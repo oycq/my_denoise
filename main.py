@@ -23,7 +23,7 @@ def train():
     if IF_WANDB:
         import wandb
         os.environ["WANDB_API_KEY"] = "72217df9e0f4d28c36a5727db964576fb2caac26"
-        wandb.init(project="test_model", name="nikon")
+        wandb.init(project="test_model", name="xiaobiesan")
 
     dataset = ksigma.RawDenoisingDataset()
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True, num_workers=8, pin_memory=True)
